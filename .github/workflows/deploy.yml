@@ -45,10 +45,15 @@ jobs:
             fi
           }
 
-          # O caminho absoluto do clone varia (/home, /home1...): busca pelo nome do repositório.
+          # O clone pode ter outro nome de pasta no cPanel: busca pela URL do GitHub e, se não achar, pelo nome da pasta.
           R=$(api "VersionControl/retrieve"); check "$R" "Listar repositórios"
-          ROOT=$(echo "$R" | jq -r --arg n "$REPO_NAME" '.data[] | select(.repository_root | endswith("/" + $n)) | .repository_root' | head -n1)
-          [ -n "$ROOT" ] || { echo "::error::Repositório $REPO_NAME não encontrado no cPanel"; exit 1; }
+          ROOT=$(echo "$R" | jq -r --arg n "$REPO_NAME" '.data[] | select((.source_repository.url // "") | test("[/:]Bravo-Holding/" + $n + "(\\.git)?$"; "i")) | .repository_root' | head -n1)
+          [ -n "$ROOT" ] || ROOT=$(echo "$R" | jq -r --arg n "$REPO_NAME" '.data[] | select(.repository_root | endswith("/" + $n)) | .repository_root' | head -n1)
+          if [ -z "$ROOT" ]; then
+            echo "::error::Repositório $REPO_NAME não encontrado no cPanel. Clones existentes:"
+            echo "$R" | jq -r '.data[] | "  " + (.repository_root | split("/") | last) + " <- " + (.source_repository.url // "sem remoto")'
+            exit 1
+          fi
           echo "Clone no cPanel: $ROOT"
 
           ENC=$(jq -rn --arg v "$ROOT" '$v|@uri')
