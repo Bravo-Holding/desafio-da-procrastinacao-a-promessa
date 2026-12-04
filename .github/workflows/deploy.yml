@@ -1,0 +1,78 @@
+name: Deploy no cPanel
+
+# A cada push na branch principal: "Update from Remote" + "Deploy HEAD Commit" no cPanel via UAPI.
+# O que é copiado e pra onde continua definido no .cpanel.yml.
+# O token dá acesso à conta cPanel inteira: roda só em push na branch principal, nunca em pull request.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-cpanel
+  cancel-in-progress: false
+
+env:
+  CPANEL_HOST: br238.hostgator.com.br
+  CPANEL_USER: ewertt82
+  REPO_NAME: desafio-da-procrastinacao-a-promessa
+  LIVE_URL: https://ebravoholding.com/pages/desafios/v7/
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Pull e deploy no cPanel
+        env:
+          CPANEL_TOKEN: ${{ secrets.CPANEL_TOKEN }}
+        run: |
+          set -euo pipefail
+          [ -n "${CPANEL_TOKEN}" ] || { echo "::error::Segredo CPANEL_TOKEN não configurado"; exit 1; }
+          api() {
+            curl -sS --fail-with-body --max-time 60 \
+              -H "Authorization: cpanel ${CPANEL_USER}:${CPANEL_TOKEN}" \
+              "https://${CPANEL_HOST}:2083/execute/$1"
+          }
+          check() {
+            if [ "$(echo "$1" | jq -r '.status')" != "1" ]; then
+              echo "::error::$2 falhou: $(echo "$1" | jq -c '.errors')"; exit 1
+            fi
+          }
+
+          # O caminho absoluto do clone varia (/home, /home1...): busca pelo nome do repositório.
+          R=$(api "VersionControl/retrieve"); check "$R" "Listar repositórios"
+          ROOT=$(echo "$R" | jq -r --arg n "$REPO_NAME" '.data[] | select(.repository_root | endswith("/" + $n)) | .repository_root' | head -n1)
+          [ -n "$ROOT" ] || { echo "::error::Repositório $REPO_NAME não encontrado no cPanel"; exit 1; }
+          echo "Clone no cPanel: $ROOT"
+
+          ENC=$(jq -rn --arg v "$ROOT" '$v|@uri')
+          U=$(api "VersionControl/update?repository_root=${ENC}&branch=${GITHUB_REF_NAME}"); check "$U" "Update from Remote"
+          D=$(api "VersionControlDeployment/create?repository_root=${ENC}"); check "$D" "Deploy HEAD Commit"
+          echo "Deploy enfileirado."
+
+      - name: Confere a versão publicada
+        run: |
+          set -euo pipefail
+          # A Cloudflare ofusca e-mail no HTML servido (troca o mailto e injeta email-decode.min.js):
+          # essas linhas saem dos dois lados antes de comparar.
+          norm() {
+            sed -E 's#<script data-cfasync="false" src="/cdn-cgi/scripts/[^"]*/email-decode\.min\.js"></script>##' \
+              | grep -vE 'mailto:|__cf_email__|/cdn-cgi/l/email-protection' || true
+          }
+          norm < index.html > /tmp/want.html
+          for i in $(seq 1 12); do
+            curl -sS --max-time 20 -H 'Cache-Control: no-cache' "${LIVE_URL}?d=${GITHUB_SHA}" | norm > /tmp/got.html || true
+            if cmp -s /tmp/got.html /tmp/want.html; then
+              echo "No ar: index.html idêntico ao commit ${GITHUB_SHA::7}."; exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::Depois de 2 min o index.html no ar ainda difere do commit."
+          diff /tmp/got.html /tmp/want.html | head -40 || true
+          exit 1
